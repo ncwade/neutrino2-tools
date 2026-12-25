@@ -1,0 +1,41 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "neutrino2-tools"
+version = "0.1.0"
+description = "Container inspector (FV51MAC1/FERMV510/FEAG3M01/FERMSPC1) and portable .fadapt (FADAPT01) LoRA adapter tooling for Neutrino-2"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+[project.optional-dependencies]
+safetensors = ["safetensors>=0.4"]
+mlx = ["mlx>=0.16", "safetensors>=0.4"]
+dev = ["pytest>=8.0", "safetensors>=0.4"]
+
+[project.scripts]
+neutrino2-inspect = "neutrino2_tools.inspect_fv51:main"
+neutrino2-fadapt = "neutrino2_tools.fadapt_tool:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/neutrino2_tools"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
