@@ -30,6 +30,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import re
 import struct
 from dataclasses import dataclass
@@ -756,6 +757,249 @@ def convert_mlx_safetensors(
     return info
 
 
+def _gram_fro_norm(b: np.ndarray, a: np.ndarray) -> float:
+    """Exact Frobenius norm ||B @ A||_F via r x r Gram matrices without materializing B @ A."""
+    b64 = b.astype(np.float64, copy=False)
+    a64 = a.astype(np.float64, copy=False)
+    g_b = b64.T @ b64
+    g_a = a64 @ a64.T
+    val = float(np.sum(g_b * g_a))
+    return math.sqrt(max(val, 0.0))
+
+
+def _trim_top_density(mat: np.ndarray, density: float) -> np.ndarray:
+    """Keep top `density` fraction of entries by absolute magnitude; zero the rest."""
+    if density >= 1.0:
+        return mat
+    n_total = mat.size
+    n_keep = max(1, int(round(n_total * density)))
+    if n_keep >= n_total:
+        return mat
+    abs_flat = np.abs(mat).ravel()
+    thresh = float(np.partition(abs_flat, n_total - n_keep)[n_total - n_keep])
+    if thresh <= 0.0:
+        return np.where(np.abs(mat) > 0.0, mat, np.float32(0.0)).astype(np.float32, copy=False)
+    return np.where(np.abs(mat) >= thresh, mat, np.float32(0.0)).astype(np.float32, copy=False)
+
+
+def _randomized_svd(
+    mat: np.ndarray,
+    rank: int,
+    rng: np.random.Generator,
+    n_iter: int = 2,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Deterministic Halko-Martinsson-Tropp randomized SVD with power iterations."""
+    m, n = mat.shape
+    min_dim = min(m, n)
+    r_eff = min(rank, min_dim)
+    oversample = min(16, min_dim - r_eff)
+    k = r_eff + oversample
+    if min_dim <= k + 16:
+        u, sv, vt = np.linalg.svd(mat, full_matrices=False)
+        return u[:, :r_eff], sv[:r_eff], vt[:r_eff, :]
+    omega = rng.standard_normal((n, k)).astype(np.float32, copy=False)
+    y = mat @ omega
+    q, _ = np.linalg.qr(y, mode="reduced")
+    for _ in range(n_iter):
+        z, _ = np.linalg.qr(mat.T @ q, mode="reduced")
+        q, _ = np.linalg.qr(mat @ z, mode="reduced")
+    core = q.T @ mat
+    u, sv, vt = np.linalg.svd(core, full_matrices=False)
+    return q @ u[:, :r_eff], sv[:r_eff], vt[:r_eff, :]
+
+
+def merge_fadapt(
+    inputs: list[tuple[str | Path, float]],
+    output_path: str | Path,
+    *,
+    method: str = "svd",
+    rank: int | None = None,
+    density: float = 0.5,
+    scale: float = 1.0,
+    dtype: str = "bfloat16",
+    name: str | None = None,
+    seed: int = 0,
+) -> dict[str, Any]:
+    """Merge two or more `.fadapt` (FADAPT01) LoRA adapters into a single `.fadapt` file.
+
+    Supported methods:
+      - ``concat``: exact zero-error weighted sum via block concatenation (requires sum(r_i) <= 256).
+      - ``svd``: thin-QR + core SVD of the weighted concatenation compressed to ``rank`` (1..256).
+      - ``ties-svd``: magnitude trim to top ``density``, weighted sign election, disjoint mean,
+        then deterministic randomized SVD compression to ``rank`` (1..256).
+
+    Output is always written with ``pre_scaled_b=True`` (effective ``scale=1.0``).
+    """
+    if len(inputs) < 2:
+        raise ValueError(f"merge_fadapt requires at least 2 inputs, got {len(inputs)}")
+    if method not in ("concat", "svd", "ties-svd"):
+        raise ValueError(f"Unsupported merge method {method!r}; expected 'concat', 'svd', or 'ties-svd'")
+    if dtype not in ("bfloat16", "float16"):
+        raise ValueError(f"Unsupported dtype {dtype!r}; expected 'bfloat16' or 'float16'")
+    if method in ("svd", "ties-svd"):
+        if rank is None or not (MIN_RANK <= int(rank) <= MAX_RANK):
+            raise ValueError(
+                f"Method {method!r} requires 1 <= rank <= {MAX_RANK}, got {rank!r}"
+            )
+    if method == "ties-svd" and not (0.0 < float(density) <= 1.0):
+        raise ValueError(f"density must be in (0, 1], got {density}")
+
+    loaded: list[tuple[dict[str, Any], float, dict[tuple[int, str], LoraPair]]] = []
+    input_meta: list[dict[str, Any]] = []
+    all_slots: set[tuple[int, str]] = set()
+    for raw_path, weight in inputs:
+        p = Path(raw_path)
+        info, pairs = read_fadapt_tensors(p)
+        slot_map = {(pair.layer, pair.module): pair for pair in pairs}
+        all_slots.update(slot_map.keys())
+        w_f = float(weight)
+        s_i = float(info["scale"])
+        loaded.append((info, w_f, slot_map))
+        input_meta.append(
+            {
+                "path": str(p),
+                "weight": w_f,
+                "native_scale": s_i,
+                "rank": int(info["rank"]),
+                "name": info.get("name", p.stem),
+            }
+        )
+
+    if not all_slots:
+        raise ValueError("No LoRA slots found across input adapters")
+
+    sorted_slots = sorted(all_slots, key=lambda s: (s[0], MODULE_SPECS[s[1]][0]))
+    out_pairs: list[LoraPair] = []
+    total_energy_ret = 0.0
+    total_energy_all = 0.0
+    total_out_fro = 0.0
+    total_in_weighted_fro = 0.0
+    ranks_per_slot: list[int] = []
+
+    for layer, mod in sorted_slots:
+        slot_id, in_dim, out_dim = MODULE_SPECS[mod]
+        present = [
+            (info, w_f, slot_map[(layer, mod)])
+            for info, w_f, slot_map in loaded
+            if (layer, mod) in slot_map
+        ]
+        if not present:
+            continue
+
+        # Accumulate reference weighted input Frobenius norm for norm_ratio.
+        slot_in_fro = 0.0
+        for info, w_f, pair in present:
+            s_i = float(info["scale"])
+            dw_i_fro = abs(s_i) * _gram_fro_norm(pair.b, pair.a)
+            slot_in_fro += abs(w_f) * dw_i_fro
+        total_in_weighted_fro += slot_in_fro
+
+        if method in ("concat", "svd"):
+            r_sum = sum(int(pair.a.shape[0]) for _, _, pair in present)
+            if method == "concat" and r_sum > MAX_RANK:
+                raise ValueError(
+                    f"concat rank {r_sum} exceeds MAX_RANK={MAX_RANK} for L{layer:02d}.{mod}; "
+                    f"use --method svd or --method ties-svd"
+                )
+            b_parts: list[np.ndarray] = []
+            a_parts: list[np.ndarray] = []
+            for info, w_f, pair in present:
+                s_i = float(info["scale"])
+                c_i = float(scale) * w_f * s_i
+                mag = math.sqrt(abs(c_i))
+                sgn = 1.0 if c_i >= 0.0 else -1.0
+                b_parts.append((sgn * mag) * pair.b.astype(np.float32, copy=False))
+                a_parts.append(mag * pair.a.astype(np.float32, copy=False))
+            b_cat = np.hstack(b_parts)
+            a_cat = np.vstack(a_parts)
+
+            if method == "concat":
+                b_out = np.ascontiguousarray(b_cat, dtype=np.float32)
+                a_out = np.ascontiguousarray(a_cat, dtype=np.float32)
+                out_fro = _gram_fro_norm(b_out, a_out)
+                total_energy_ret += out_fro * out_fro
+                total_energy_all += out_fro * out_fro
+                total_out_fro += out_fro
+            else:
+                qb, rb = np.linalg.qr(b_cat, mode="reduced")
+                qa, ra = np.linalg.qr(a_cat.T, mode="reduced")
+                core = rb @ ra.T
+                u, sv, vt = np.linalg.svd(core, full_matrices=False)
+                r_eff = min(int(rank), len(sv))  # type: ignore[arg-type]
+                sv_sq = sv.astype(np.float64) ** 2
+                slot_tot_e = float(np.sum(sv_sq))
+                slot_ret_e = float(np.sum(sv_sq[:r_eff]))
+                total_energy_all += slot_tot_e
+                total_energy_ret += slot_ret_e
+                total_out_fro += math.sqrt(max(slot_ret_e, 0.0))
+                sqrt_s = np.sqrt(np.maximum(sv[:r_eff], 0.0)).astype(np.float32)
+                b_out = np.ascontiguousarray((qb @ u[:, :r_eff]) * sqrt_s[None, :], dtype=np.float32)
+                a_out = np.ascontiguousarray(sqrt_s[:, None] * (vt[:r_eff, :] @ qa.T), dtype=np.float32)
+        else:
+            # ties-svd: materialize dw_i, trim, elect sign, disjoint weighted merge, rSVD.
+            trimmed_list: list[tuple[float, np.ndarray]] = []
+            sign_sum = np.zeros((out_dim, in_dim), dtype=np.float32)
+            for info, w_f, pair in present:
+                s_i = float(info["scale"])
+                dw_i = np.float32(s_i) * (
+                    pair.b.astype(np.float32, copy=False) @ pair.a.astype(np.float32, copy=False)
+                )
+                tr = _trim_top_density(dw_i, float(density))
+                trimmed_list.append((w_f, tr))
+                sign_sum += np.float32(w_f) * tr
+
+            elected = np.sign(sign_sum)
+            num = np.zeros((out_dim, in_dim), dtype=np.float32)
+            den = np.zeros((out_dim, in_dim), dtype=np.float32)
+            for w_f, tr in trimmed_list:
+                agree = (np.sign(tr) == elected) & (tr != 0.0)
+                num += np.where(agree, np.float32(w_f) * tr, np.float32(0.0))
+                den += np.where(agree, np.float32(abs(w_f)), np.float32(0.0))
+            safe_den = np.where(den > 0.0, den, np.float32(1.0))
+            dw_merged = np.float32(scale) * np.where(den > 0.0, num / safe_den, np.float32(0.0))
+
+            r_eff = min(int(rank), out_dim, in_dim)  # type: ignore[arg-type]
+            rng = np.random.default_rng(int(seed) + layer * 16 + slot_id)
+            u_r, sv_r, vt_r = _randomized_svd(dw_merged, r_eff, rng, n_iter=2)
+            slot_tot_e = float(np.sum(dw_merged.astype(np.float64) ** 2))
+            slot_ret_e = float(np.sum(sv_r.astype(np.float64) ** 2))
+            total_energy_all += slot_tot_e
+            total_energy_ret += slot_ret_e
+            total_out_fro += math.sqrt(max(slot_ret_e, 0.0))
+            sqrt_s = np.sqrt(np.maximum(sv_r, 0.0)).astype(np.float32)
+            b_out = np.ascontiguousarray(u_r * sqrt_s[None, :], dtype=np.float32)
+            a_out = np.ascontiguousarray(sqrt_s[:, None] * vt_r, dtype=np.float32)
+
+        ranks_per_slot.append(int(a_out.shape[0]))
+        out_pairs.append(LoraPair(layer=layer, module=mod, a=a_out, b=b_out))
+
+    fro_energy_retained = (total_energy_ret / total_energy_all) if total_energy_all > 0.0 else 1.0
+    norm_ratio = (total_out_fro / total_in_weighted_fro) if total_in_weighted_fro > 0.0 else 0.0
+
+    out_name = name or f"soup-{method}-r{max(ranks_per_slot)}"
+    meta = pack_fadapt(
+        out_pairs,
+        output_path,
+        name=out_name,
+        alpha=float(max(ranks_per_slot)),
+        pre_scaled_b=True,
+        dtype=dtype,
+    )
+    meta.update(
+        {
+            "method": method,
+            "density": float(density) if method == "ties-svd" else None,
+            "global_scale": float(scale),
+            "inputs": input_meta,
+            "fro_energy_retained": round(fro_energy_retained, 6),
+            "norm_ratio": round(norm_ratio, 6),
+            "rank_per_slot_min": min(ranks_per_slot),
+            "rank_per_slot_max": max(ranks_per_slot),
+        }
+    )
+    return meta
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="FADAPT01 (.fadapt) LoRA adapter utility.")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -791,6 +1035,27 @@ def main(argv: list[str] | None = None) -> int:
     p_mlx.add_argument("--scale", type=float, default=None, help="Override explicit MLX LoRA scale factor")
     p_mlx.add_argument("--dtype", choices=("float16", "bfloat16"), default="float16")
     p_mlx.add_argument("--pre-scaled-b", action="store_true")
+
+    p_merge = sub.add_parser(
+        "merge",
+        help="Merge two or more .fadapt LoRA adapters (concat, svd, or ties-svd)",
+    )
+    p_merge.add_argument(
+        "--input",
+        dest="inputs",
+        action="append",
+        required=True,
+        metavar="PATH:WEIGHT",
+        help="Input .fadapt path and weight separated by ':' (repeat >= 2 times)",
+    )
+    p_merge.add_argument("--output", type=Path, required=True)
+    p_merge.add_argument("--method", choices=("concat", "svd", "ties-svd"), default="svd")
+    p_merge.add_argument("--rank", type=int, default=None, help="Target rank (required for svd/ties-svd)")
+    p_merge.add_argument("--density", type=float, default=0.5, help="Top-magnitude density for ties-svd")
+    p_merge.add_argument("--scale", type=float, default=1.0, help="Global multiplier applied before packing")
+    p_merge.add_argument("--dtype", choices=("bfloat16", "float16"), default="bfloat16")
+    p_merge.add_argument("--name", default=None)
+    p_merge.add_argument("--seed", type=int, default=0)
 
     args = ap.parse_args(argv)
     if args.cmd == "inspect":
@@ -834,6 +1099,26 @@ def main(argv: list[str] | None = None) -> int:
             scale=args.scale,
             dtype=args.dtype,
             pre_scaled_b=args.pre_scaled_b,
+        )
+        print(json.dumps(info, indent=2))
+        return 0
+    if args.cmd == "merge":
+        parsed_inputs: list[tuple[str, float]] = []
+        for spec in args.inputs:
+            if ":" not in spec:
+                raise ValueError(f"Expected PATH:WEIGHT for --input, got {spec!r}")
+            raw_path, raw_w = spec.rsplit(":", 1)
+            parsed_inputs.append((raw_path, float(raw_w)))
+        info = merge_fadapt(
+            parsed_inputs,
+            args.output,
+            method=args.method,
+            rank=args.rank,
+            density=args.density,
+            scale=args.scale,
+            dtype=args.dtype,
+            name=args.name,
+            seed=args.seed,
         )
         print(json.dumps(info, indent=2))
         return 0

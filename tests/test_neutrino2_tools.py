@@ -323,3 +323,154 @@ def test_fadapt_validation_rejects_bad_inputs(tmp_path: Path) -> None:
     badm.write_bytes(b"NOPE0000" + b"\x00" * 64)
     with pytest.raises(ValueError, match="Invalid FADAPT01 header"):
         fadapt_tool.validate_fadapt(badm)
+
+
+# ---------------------------------------------------------------------------
+# merge_fadapt tests
+# ---------------------------------------------------------------------------
+
+def test_merge_concat_exact_parity(tmp_path: Path) -> None:
+    rng = np.random.default_rng(101)
+    a1 = rng.normal(0.0, 0.05, size=(4, 2304)).astype(np.float32)
+    b1 = rng.normal(0.0, 0.05, size=(128, 4)).astype(np.float32)
+    a1_rpb = rng.normal(0.0, 0.05, size=(4, 2304)).astype(np.float32)
+    b1_rpb = rng.normal(0.0, 0.05, size=(384, 4)).astype(np.float32)
+
+    a2 = rng.normal(0.0, 0.05, size=(6, 2304)).astype(np.float32)
+    b2 = rng.normal(0.0, 0.05, size=(128, 6)).astype(np.float32)
+
+    p1 = tmp_path / "a1.fadapt"
+    p2 = tmp_path / "a2.fadapt"
+    fadapt_tool.pack_fadapt(
+        [
+            fadapt_tool.LoraPair(0, "mlp_gate", a1, b1),
+            fadapt_tool.LoraPair(0, "rpb_proj", a1_rpb, b1_rpb),
+        ],
+        p1,
+        alpha=8.0,
+        dtype="float16",
+        name="m1",
+    )
+    fadapt_tool.pack_fadapt(
+        [fadapt_tool.LoraPair(0, "mlp_gate", a2, b2)],
+        p2,
+        alpha=3.0,
+        dtype="bfloat16",
+        name="m2",
+    )
+
+    out = tmp_path / "concat.fadapt"
+    meta = fadapt_tool.merge_fadapt(
+        [(p1, 0.6), (p2, 0.4)],
+        out,
+        method="concat",
+        scale=1.2,
+        dtype="bfloat16",
+        name="concat-test",
+    )
+    assert meta["method"] == "concat"
+    assert meta["pre_scaled_b"] is True
+    assert meta["scale"] == pytest.approx(1.0)
+    assert meta["flags"] & fadapt_tool.FLAG_PRE_SCALED_B
+    assert meta["rank_per_slot_min"] == 4
+    assert meta["rank_per_slot_max"] == 10
+    assert meta["fro_energy_retained"] == pytest.approx(1.0)
+
+    info, pairs = fadapt_tool.read_fadapt_tensors(out)
+    assert info["pre_scaled_b"] is True
+    assert info["scale"] == pytest.approx(1.0)
+    by_mod = {p.module: p for p in pairs}
+    assert set(by_mod.keys()) == {"mlp_gate", "rpb_proj"}
+
+    _, p1_dec = fadapt_tool.read_fadapt_tensors(p1)
+    _, p2_dec = fadapt_tool.read_fadapt_tensors(p2)
+    p1_by_mod = {p.module: p for p in p1_dec}
+    p2_by_mod = {p.module: p for p in p2_dec}
+    ref_mg = 1.2 * (
+        0.6 * 2.0 * (p1_by_mod["mlp_gate"].b @ p1_by_mod["mlp_gate"].a)
+        + 0.4 * 0.5 * (p2_by_mod["mlp_gate"].b @ p2_by_mod["mlp_gate"].a)
+    )
+    got_mg = by_mod["mlp_gate"].b @ by_mod["mlp_gate"].a
+    assert float(np.linalg.norm(got_mg - ref_mg) / np.linalg.norm(ref_mg)) < 1e-2
+
+    big1 = tmp_path / "big1.fadapt"
+    big2 = tmp_path / "big2.fadapt"
+    fadapt_tool.make_zero_adapter(big1, layers=[0], modules=["mlp_gate"], rank=200)
+    fadapt_tool.make_zero_adapter(big2, layers=[0], modules=["mlp_gate"], rank=60)
+    with pytest.raises(ValueError, match="exceeds MAX_RANK"):
+        fadapt_tool.merge_fadapt([(big1, 0.5), (big2, 0.5)], tmp_path / "too_big.fadapt", method="concat")
+
+
+def test_merge_svd_full_and_truncated(tmp_path: Path) -> None:
+    rng = np.random.default_rng(202)
+    p1 = tmp_path / "s1.fadapt"
+    p2 = tmp_path / "s2.fadapt"
+    fadapt_tool.pack_fadapt(
+        [fadapt_tool.LoraPair(1, "mlp_gate", rng.normal(0, 0.04, (6, 2304)), rng.normal(0, 0.04, (128, 6)))],
+        p1, alpha=6.0, dtype="bfloat16",
+    )
+    fadapt_tool.pack_fadapt(
+        [fadapt_tool.LoraPair(1, "mlp_gate", rng.normal(0, 0.04, (6, 2304)), rng.normal(0, 0.04, (128, 6)))],
+        p2, alpha=6.0, dtype="bfloat16",
+    )
+
+    out_cat = tmp_path / "cat.fadapt"
+    out_full = tmp_path / "svd_full.fadapt"
+    out_trunc = tmp_path / "svd_trunc.fadapt"
+    fadapt_tool.merge_fadapt([(p1, 0.7), (p2, 0.3)], out_cat, method="concat", dtype="bfloat16")
+    m_full = fadapt_tool.merge_fadapt([(p1, 0.7), (p2, 0.3)], out_full, method="svd", rank=12, dtype="bfloat16")
+    m_trunc = fadapt_tool.merge_fadapt([(p1, 0.7), (p2, 0.3)], out_trunc, method="svd", rank=4, dtype="bfloat16")
+
+    assert m_full["fro_energy_retained"] > 0.999
+    assert 0.0 < m_trunc["fro_energy_retained"] < m_full["fro_energy_retained"]
+    assert m_trunc["rank_per_slot_max"] == 4
+
+    _, c_pairs = fadapt_tool.read_fadapt_tensors(out_cat)
+    _, f_pairs = fadapt_tool.read_fadapt_tensors(out_full)
+    ref = c_pairs[0].b @ c_pairs[0].a
+    got = f_pairs[0].b @ f_pairs[0].a
+    assert float(np.linalg.norm(got - ref) / np.linalg.norm(ref)) < 1.5e-2
+
+
+def test_merge_ties_svd_resolves_sign_conflicts(tmp_path: Path) -> None:
+    rng = np.random.default_rng(303)
+    u = rng.normal(0.0, 0.1, size=(128, 1)).astype(np.float32)
+    v = rng.normal(0.0, 0.1, size=(1, 2304)).astype(np.float32)
+    p1 = tmp_path / "t1.fadapt"
+    p2 = tmp_path / "t2.fadapt"
+    p3 = tmp_path / "t3.fadapt"
+    fadapt_tool.pack_fadapt([fadapt_tool.LoraPair(0, "mlp_gate", v, u)], p1, alpha=1.0, dtype="bfloat16")
+    fadapt_tool.pack_fadapt([fadapt_tool.LoraPair(0, "mlp_gate", v, u)], p2, alpha=1.0, dtype="bfloat16")
+    fadapt_tool.pack_fadapt([fadapt_tool.LoraPair(0, "mlp_gate", v, -u)], p3, alpha=1.0, dtype="bfloat16")
+
+    out = tmp_path / "ties.fadapt"
+    meta = fadapt_tool.merge_fadapt(
+        [(p1, 0.45), (p2, 0.30), (p3, 0.25)],
+        out,
+        method="ties-svd",
+        rank=4,
+        density=0.5,
+        dtype="bfloat16",
+    )
+    assert meta["method"] == "ties-svd"
+    assert meta["pre_scaled_b"] is True
+    assert meta["scale"] == pytest.approx(1.0)
+    assert meta["fro_energy_retained"] > 0.99
+    assert meta["norm_ratio"] > 0.0
+
+    _, pairs = fadapt_tool.read_fadapt_tensors(out)
+    got = pairs[0].b @ pairs[0].a
+    ref_dir = u @ v
+    cos = float(np.sum(got * ref_dir) / (np.linalg.norm(got) * np.linalg.norm(ref_dir)))
+    assert cos > 0.90
+
+    out_full = tmp_path / "ties_full.fadapt"
+    m_full = fadapt_tool.merge_fadapt(
+        [(p1, 0.45), (p2, 0.30), (p3, 0.25)],
+        out_full,
+        method="ties-svd",
+        rank=4,
+        density=1.0,
+        dtype="bfloat16",
+    )
+    assert m_full["norm_ratio"] >= meta["norm_ratio"]

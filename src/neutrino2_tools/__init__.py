@@ -23,6 +23,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
     "convert_mlx_safetensors": ("fadapt_tool", "convert_mlx_safetensors"),
     "convert_peft_safetensors": ("fadapt_tool", "convert_peft_safetensors"),
     "make_zero_adapter": ("fadapt_tool", "make_zero_adapter"),
+    "merge_fadapt": ("fadapt_tool", "merge_fadapt"),
     "pack_fadapt": ("fadapt_tool", "pack_fadapt"),
     "read_fadapt_tensors": ("fadapt_tool", "read_fadapt_tensors"),
     "validate_fadapt": ("fadapt_tool", "validate_fadapt"),

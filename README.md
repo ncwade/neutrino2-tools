@@ -62,6 +62,14 @@ neutrino2-fadapt from-peft ./my_peft_adapter ./my_adapter.fadapt --dtype float16
 neutrino2-fadapt from-mlx ./my_mlx_adapter/adapters.safetensors ./my_adapter.fadapt \
   --alpha 16 --dtype float16
 
+# Merge two or more .fadapt adapters (concat, thin-QR svd, or ties-svd)
+neutrino2-fadapt merge \
+  --input ./adapter_a.fadapt:0.50 \
+  --input ./adapter_b.fadapt:0.30 \
+  --input ./adapter_c.fadapt:0.20 \
+  --output ./soup.fadapt \
+  --method svd --rank 64 --dtype bfloat16
+
 # Serve Neutrino-2 with your portable adapter
 fermion serve neutrino-2 --adapter ./my_adapter.fadapt
 ```
